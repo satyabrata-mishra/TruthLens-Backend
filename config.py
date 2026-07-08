@@ -1,9 +1,10 @@
 import os
-from pathlib import Path
-BASE_DIR = Path(__file__).resolve().parent
 
-#Configuration for normal image prediction
-MODEL_PATH = BASE_DIR / "dl_models" / "custom_cnn.keras"
-print(f"Model path: {MODEL_PATH}")
-LAST_CONV_LAYER_NAME = "conv2d_35"
-IMAGE_SIZE = (32, 32)
+NORMAL_MODEL_PATH = os.getenv("NORMAL_MODEL_PATH", "dl_models/custom_cnn.keras")
+PREMIUM_MODEL_PATH = os.getenv("PREMIUM_MODEL_PATH", "dl_models/efficientnetb0.keras")
+
+NORMAL_LAST_CONV = os.getenv("NORMAL_LAST_CONV", "conv2d_35")
+PREMIUM_LAST_CONV = os.getenv("PREMIUM_LAST_CONV", "top_activation")
+
+NORMAL_IMAGE_SIZE = (32, 32)
+PREMIUM_IMAGE_SIZE = (224, 224)

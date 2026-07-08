@@ -1,9 +1,8 @@
 import base64
 import numpy as np
 import cv2
-from config import IMAGE_SIZE
 
-def decode_and_preprocess_image(file_bytes: bytes):
+def decode_and_preprocess_image(file_bytes: bytes, target_size: tuple):
     """
     Decodes uploaded image bytes, converts BGR to RGB, and generates a preprocessed,
     resized numpy array ready for CNN input.
@@ -16,7 +15,7 @@ def decode_and_preprocess_image(file_bytes: bytes):
     img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
     original_rgb = img_rgb.copy()
     
-    img_resized = cv2.resize(img_rgb, IMAGE_SIZE)
+    img_resized = cv2.resize(img_rgb, target_size)
     img_resized = img_resized.astype(np.float32) / 255.0
     img_resized = np.expand_dims(img_resized, axis=0)
     

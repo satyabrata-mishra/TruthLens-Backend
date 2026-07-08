@@ -1,21 +1,41 @@
 import tensorflow as tf
-from config import MODEL_PATH, LAST_CONV_LAYER_NAME
+from config import (
+    NORMAL_MODEL_PATH,
+    PREMIUM_MODEL_PATH,
+    NORMAL_LAST_CONV,
+    PREMIUM_LAST_CONV,
+    NORMAL_IMAGE_SIZE,
+    PREMIUM_IMAGE_SIZE
+)
 from utils.image_utils import decode_and_preprocess_image, apply_gradcam_overlay
 
 class PredictionService:
     normal_model = None
     premium_model = None
+    premium_backbone_model = None
+    premium_head_layers = []
 
     @classmethod
     def load_models(cls):
         """Loads both normal and premium models into memory and warms them up."""
         print("Loading normal and premium models...")
-        cls.normal_model = tf.keras.models.load_model(MODEL_PATH)
-        cls.premium_model = tf.keras.models.load_model(MODEL_PATH)
+        # 1. Load and warm up the normal model (Custom CNN)
+        cls.normal_model = tf.keras.models.load_model(NORMAL_MODEL_PATH)
+        _ = cls.normal_model(tf.zeros((1,) + NORMAL_IMAGE_SIZE + (3,)))
         
-        # Warmup models
-        _ = cls.normal_model(tf.zeros((1, 32, 32, 3)))
-        _ = cls.premium_model(tf.zeros((1, 32, 32, 3)))
+        # 2. Load and warm up the premium model (EfficientNet-B0)
+        cls.premium_model = tf.keras.models.load_model(PREMIUM_MODEL_PATH)
+        
+        # Extract the backbone model and classification head layers for Grad-CAM
+        backbone = cls.premium_model.get_layer('efficientnetb0')
+        top_activation = backbone.get_layer(PREMIUM_LAST_CONV)
+        cls.premium_backbone_model = tf.keras.Model(backbone.input, top_activation.output)
+        cls.premium_head_layers = [l for l in cls.premium_model.layers if l.name != 'efficientnetb0']
+        
+        # Warmup premium model and backbone sub-model
+        _ = cls.premium_model(tf.zeros((1,) + PREMIUM_IMAGE_SIZE + (3,)))
+        _ = cls.premium_backbone_model(tf.zeros((1,) + PREMIUM_IMAGE_SIZE + (3,)))
+        
         print("Models loaded and warmed up successfully.")
 
     @classmethod
@@ -23,6 +43,8 @@ class PredictionService:
         """Cleans up model resources from memory."""
         cls.normal_model = None
         cls.premium_model = None
+        cls.premium_backbone_model = None
+        cls.premium_head_layers = []
         print("Models cleared from memory.")
 
     @classmethod
@@ -34,31 +56,47 @@ class PredictionService:
         """
         if model_key == "normal":
             model = cls.normal_model
+            target_size = NORMAL_IMAGE_SIZE
+            last_conv_name = NORMAL_LAST_CONV
         elif model_key == "premium":
             model = cls.premium_model
+            target_size = PREMIUM_IMAGE_SIZE
         else:
             raise ValueError(f"Unknown model key: {model_key}")
             
         if model is None:
             raise RuntimeError(f"Model '{model_key}' is not loaded.")
 
-        # Decode and preprocess the uploaded image bytes
-        original_rgb, img_array = decode_and_preprocess_image(file_bytes)
+        # Decode and preprocess the uploaded image bytes using correct target resolution
+        original_rgb, img_array = decode_and_preprocess_image(file_bytes, target_size)
         img_tensor = tf.convert_to_tensor(img_array)
         
         with tf.GradientTape() as tape:
-            x = img_tensor
-            last_conv_layer_output = None
-            for layer in model.layers:
-                try:
-                    x = layer(x, training=False)
-                except TypeError:
-                    x = layer(x)
-                    
-                if layer.name == LAST_CONV_LAYER_NAME:
-                    last_conv_layer_output = x
-                    tape.watch(last_conv_layer_output)
-                    
+            if model_key == "normal":
+                # Custom CNN sequential execution
+                x = img_tensor
+                last_conv_layer_output = None
+                for layer in model.layers:
+                    try:
+                        x = layer(x, training=False)
+                    except TypeError:
+                        x = layer(x)
+                        
+                    if layer.name == last_conv_name:
+                        last_conv_layer_output = x
+                        tape.watch(last_conv_layer_output)
+            else:
+                # EfficientNet split backbone + head execution to get nested activation
+                last_conv_layer_output = cls.premium_backbone_model(img_tensor, training=False)
+                tape.watch(last_conv_layer_output)
+                
+                x = last_conv_layer_output
+                for layer in cls.premium_head_layers:
+                    try:
+                        x = layer(x, training=False)
+                    except TypeError:
+                        x = layer(x)
+                        
             # Get the sigmoid probability (first element of final dense layer output)
             prob_tensor = x[:, 0]
             probability = float(prob_tensor.numpy()[0])
