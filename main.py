@@ -1,3 +1,8 @@
+import os
+# Force TensorFlow to CPU-only mode to prevent CUDA/GPU initialization errors in production
+os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
+os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
+
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
