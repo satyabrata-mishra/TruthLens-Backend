@@ -6,13 +6,8 @@ from routers.predict import router as predict_router
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Load and compile models on startup
-    try:
-        PredictionService.load_models()
-    except Exception as e:
-        print(f"Failed to load models at startup: {e}")
-        raise e
-        
+    # Startup: Load zero models initially (Lazy loading mode)
+    print("Application startup: Lazy loading enabled. No models loaded initially.")
     yield
     
     # Cleanup on shutdown

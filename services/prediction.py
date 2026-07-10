@@ -1,3 +1,5 @@
+import gc
+import threading
 import tensorflow as tf
 from config import (
     NORMAL_MODEL_PATH,
@@ -14,60 +16,105 @@ class PredictionService:
     premium_model = None
     premium_backbone_model = None
     premium_head_layers = []
+    
+    # Thread-safety lock for model loading transitions
+    _lock = threading.Lock()
 
     @classmethod
-    def load_models(cls):
-        """Loads both normal and premium models into memory and warms them up."""
-        print("Loading normal and premium models...")
-        # 1. Load and warm up the normal model (Custom CNN)
-        cls.normal_model = tf.keras.models.load_model(NORMAL_MODEL_PATH)
-        _ = cls.normal_model(tf.zeros((1,) + NORMAL_IMAGE_SIZE + (3,)))
+    def _clear_memory(cls):
+        """Private helper to discard cached model references, clear the Keras session, and run GC."""
+        print("Lazy Loader: Unloading cached models and clearing TensorFlow session...")
+        cls.normal_model = None
+        cls.premium_model = None
+        cls.premium_backbone_model = None
+        cls.premium_head_layers = []
         
-        # 2. Load and warm up the premium model (EfficientNet-B0)
+        # Clear global state/session in Keras backend and collect garbage
+        tf.keras.backend.clear_session()
+        gc.collect()
+        print("Lazy Loader: Memory cleared successfully.")
+
+    @classmethod
+    def _load_normal(cls):
+        """Private helper to load and warm up the normal model (Custom CNN)."""
+        print(f"Lazy Loader: Loading normal model from '{NORMAL_MODEL_PATH}'...")
+        cls.normal_model = tf.keras.models.load_model(NORMAL_MODEL_PATH)
+        
+        # Compile and warm up model using a dummy tensor
+        _ = cls.normal_model(tf.zeros((1,) + NORMAL_IMAGE_SIZE + (3,)))
+        print("Lazy Loader: Normal model warmed up and cached.")
+
+    @classmethod
+    def _load_premium(cls):
+        """Private helper to load, split, and warm up the premium model (EfficientNet-B0)."""
+        print(f"Lazy Loader: Loading premium model from '{PREMIUM_MODEL_PATH}'...")
         cls.premium_model = tf.keras.models.load_model(PREMIUM_MODEL_PATH)
         
-        # Extract the backbone model and classification head layers for Grad-CAM
+        # Compile backbone sub-model up to 'top_activation' and extract classification head layers
         backbone = cls.premium_model.get_layer('efficientnetb0')
         top_activation = backbone.get_layer(PREMIUM_LAST_CONV)
         cls.premium_backbone_model = tf.keras.Model(backbone.input, top_activation.output)
         cls.premium_head_layers = [l for l in cls.premium_model.layers if l.name != 'efficientnetb0']
         
-        # Warmup premium model and backbone sub-model
+        # Warmup premium model and backbone sub-model using dummy tensors
         _ = cls.premium_model(tf.zeros((1,) + PREMIUM_IMAGE_SIZE + (3,)))
         _ = cls.premium_backbone_model(tf.zeros((1,) + PREMIUM_IMAGE_SIZE + (3,)))
-        
-        print("Models loaded and warmed up successfully.")
+        print("Lazy Loader: Premium model warmed up and cached.")
+
+    @classmethod
+    def ensure_model_loaded(cls, model_key: str):
+        """
+        Thread-safe method that ensures only the requested model is in memory.
+        Unloads other models first if a swap is required.
+        """
+        if model_key == "normal":
+            # Direct return if model is already loaded (avoid lock overhead)
+            if cls.normal_model is not None:
+                return
+            with cls._lock:
+                # Double-check inside lock
+                if cls.normal_model is not None:
+                    return
+                cls._clear_memory()
+                cls._load_normal()
+        elif model_key == "premium":
+            # Direct return if model is already loaded (avoid lock overhead)
+            if cls.premium_model is not None:
+                return
+            with cls._lock:
+                # Double-check inside lock
+                if cls.premium_model is not None:
+                    return
+                cls._clear_memory()
+                cls._load_premium()
+        else:
+            raise ValueError(f"Unknown model key: {model_key}")
 
     @classmethod
     def clear_models(cls):
-        """Cleans up model resources from memory."""
-        cls.normal_model = None
-        cls.premium_model = None
-        cls.premium_backbone_model = None
-        cls.premium_head_layers = []
-        print("Models cleared from memory.")
+        """Public method to clear all model memory cache (used on application shutdown)."""
+        with cls._lock:
+            cls._clear_memory()
 
     @classmethod
     def predict_and_explain(cls, model_key: str, file_bytes: bytes):
         """
-        Runs step-by-step layer prediction, computes dynamic log-odds logits,
-        calculates Grad-CAM gradients, overlays heatmap, and returns outputs.
+        Loads the requested model lazily (thread-safe), runs prediction,
+        and constructs the base64 heatmap response using step-by-step layer tracking.
         Returns: (label, confidence, heatmap_base64, png_bytes)
         """
+        # Ensure correct model is cached in memory
+        cls.ensure_model_loaded(model_key)
+        
         if model_key == "normal":
             model = cls.normal_model
             target_size = NORMAL_IMAGE_SIZE
             last_conv_name = NORMAL_LAST_CONV
-        elif model_key == "premium":
+        else:
             model = cls.premium_model
             target_size = PREMIUM_IMAGE_SIZE
-        else:
-            raise ValueError(f"Unknown model key: {model_key}")
-            
-        if model is None:
-            raise RuntimeError(f"Model '{model_key}' is not loaded.")
 
-        # Decode and preprocess the uploaded image bytes using correct target resolution
+        # Decode and preprocess the uploaded image bytes
         original_rgb, img_array = decode_and_preprocess_image(file_bytes, target_size)
         img_tensor = tf.convert_to_tensor(img_array)
         
